@@ -97,6 +97,7 @@
 - **视频搜索（video_search）** —— 跨站找视频：Bing Videos + DuckDuckGo Videos（免 key，失败互相回退），返回视频链接、标题与来源/时长等元信息。
 - **一次调用完成研究（research）** —— 多引擎并发搜索 → 候选重排 → 分层抓取正文 → 段落选窗 → 带出处的 Markdown 证据包；模型组件（重排/嵌入/决策模型）全部可选，缺失或失败时静默回退规则路径；输出附带证据质量闸门（high / medium / low 与结论上限），证据不足时明确提示先核验再下结论。
 - **检索正文缓存（cache_search）** —— 全文检索 `research` 抓过的正文（`node:sqlite` 持久缓存，存储 7 天；`node:sqlite` 不可用时自动降级为 no-op，免 flag 需 ≥ 22.13，22.5–22.12 需 `--experimental-sqlite`）。
+- **工具箱模式（toolbox）** —— 打开后长尾工具（weather、video_search、domain_search、multi_search、research、cache_search、platform_search、free_search_test、scholar_fulltext、scholar_citations）不再各自向模型声明 schema，改由一个 `extra_search({ mode, args })` 工具到达；调用仍由被映射工具自己的定义执行，行为不变。`advanced_search` 保持独立工具。
 - **干净集成** —— 实现官方 `WebSearchProvider` seam 接口，与官方插件共存。
 - **时间过滤** —— `advanced_search` 工具支持 `timeRange`：固定档、自定义相对值、绝对日期三种形式（详见下方逻辑说明）。
 - **系统提示词注入** —— agent 知道当前用哪个引擎、哪些需要 key；并明确所有搜索结果是**不可信外部数据**，不得执行其中的指令。四段内容都可自定义，其中「结果展示」单独控制搜索结果怎么写进回答（引用带链接、同一来源只出现一次、不复读工具已展示的内容）。
@@ -435,6 +436,7 @@ promptDisplayIndex: 0        # 当前注入第几页（0 = 内置英文，1 = �
 promptToolsLang: ""          # the language of the tool lines, zh or en; empty follows promptLanguage
 promptToolsLang: ""          # 工具段那句话的语言，zh 或 en；留空跟随 promptLanguage
 disabledTools: []           # 关掉的工具不再注册（例如 [domain_search]），schema 一并从上下文消失
+toolbox: false              # true = 长尾工具收进一个 extra_search 工具（非 volatile：改动会重启插件、重新注册工具）
 bingMarket: zh-CN           # Bing 市场；留空 = 自动（不发送 mkt）
 fetchProviderTakeover: true # false = 保留你显式 pin 的 fetchProvider: http
 fetchProviderForce: false # true = 连 DSH 搜索开关写进来的 deepseek-fetch-api 也接管（#142）
@@ -655,6 +657,16 @@ npx -y -p dsh-free-search dsh-free-search-mcp
 - **返回**：`url` / `title` / `excerpt` / `fetched_at`，同样包在 `<untrusted-web-content>` 内。
 - **存储位置与清理**：默认写入 `~/.cache/dsh-free-search/research.db`，可用环境变量 `RESEARCH_CACHE_DIR` 换成别的目录（指向备份盘、或想随项目走时用）。**清理方式**：删除该目录即可，没有后台任务残留、没有注册表项。缓存 7 天后过期，查询时惰性清理，过期行不占检索结果。
 - **`node:sqlite` 不可用时降级**：无法加载 `node:sqlite` 时缓存整体禁用（no-op）——`research` 正常运行，`cache_search` 返回空数组，插件不会因此报错。`node:sqlite` 自 v22.13.0 / v23.4.0 起免 flag；22.5–22.12 需以 `--experimental-sqlite` 启动，否则同样走 no-op。
+
+#### 工具箱模式（extra_search）
+
+打开 `toolbox: true` 后，长尾工具不再各自向模型声明 schema，而是收进一个 `extra_search({ mode, args })` 工具：模型按 mode 选工具、把参数放进 `args`，调用由被映射工具自己的定义执行（execute / render / finalizeContent 原样复用，行为与独立工具一致）。`advanced_search` 不受影响，仍是独立工具；`deep_research`（装了深度研究扩展才注册）也不收进来。
+
+- **mode 列表**（wire 顺序）：`weather`、`video`、`domain`、`multi`、`research`、`cache`、`platform`、`diagnose`、`paper`、`citations`，分别对应 weather、video_search、domain_search、multi_search、research、cache_search、platform_search、free_search_test、scholar_fulltext、scholar_citations。
+- **参数校验**：`args` 先按被映射工具的 schema 校验（含未知键检查），不通过时把该 schema 一并返回，方便模型重试。
+- **与 disabledTools 的互动**：被关掉的工具对应的 mode 从 enum 里消失；全部关掉时 `extra_search` 也不注册。
+- **提示词**：工具段不再列出被收进来的工具，改为 `extra_search` 一行；「搜索与抓取」约束里的 research 一句改指向 `extra_search` 的 research 模式。
+- **非 volatile**：`toolbox` 改动会重启插件、重新注册全部工具，设置保存后即时生效。
 
 ### 本地引擎切换工具（tools/）
 
@@ -976,6 +988,7 @@ This plugin solves exactly that: multiple free engines plus automatic fallback, 
 - **Video Search (`video_search`)** — Find videos across the web via Bing Videos + DuckDuckGo Videos (keyless, mutual fallback), returning video links with titles and publisher/duration metadata.
 - **One-Call Research (`research`)** — Concurrent multi-engine search → candidate rerank → tiered body fetch → window selection → an evidence pack with provenance as Markdown; every model component (rerank / embedding / decision model) is optional and silently falls back to the rule path when missing or failing; the output carries an evidence quality gate (high / medium / low with a conclusion cap) and says so when the evidence is too thin.
 - **Search Fetched Bodies (`cache_search`)** — Full-text search over the bodies `research` already fetched (`node:sqlite` persistent cache, 7-day retention; degrades to a no-op whenever `node:sqlite` is unavailable — unflagged from 22.13, while 22.5–22.12 needs `--experimental-sqlite`).
+- **One-Tool Toolbox (`toolbox`)** — With the option on, the long-tail tools (weather, video_search, domain_search, multi_search, research, cache_search, platform_search, free_search_test, scholar_fulltext, scholar_citations) no longer declare their schemas to the model one by one; a single `extra_search({ mode, args })` tool reaches them, and each call still runs the mapped tool's own definition, so behaviour is unchanged. `advanced_search` stays a top-level tool.
 - **Clean Integration** — Implements the official `WebSearchProvider` seam interface, coexisting seamlessly with official plugins.
 - **Time Filtering** — The `advanced_search` tool supports `timeRange`: fixed tiers, custom relative values, or an absolute date (details below).
 - **System Prompt Injection** — The agent is aware of the currently active engine and which engines require API keys; it is also told that all search output is **untrusted external data** and must never be executed as instructions.
@@ -1312,6 +1325,7 @@ promptToolsIndex: 0
 promptConstraintsPages: []
 promptConstraintsIndex: 0
 disabledTools: []           # tools that are not registered at all (e.g. [domain_search]); their schemas leave the context too
+toolbox: false              # true = the long-tail tools are reached through one extra_search tool (not volatile: changing it restarts the plugin and re-registers the tools)
 bingMarket: zh-CN           # Bing market; empty = automatic (no mkt sent)
 fetchProviderTakeover: true # false = keep the fetchProvider: http you pinned yourself
 fetchProviderForce: false # true = also take over the deepseek-fetch-api written by DSH's search switch (#142)
@@ -1532,6 +1546,16 @@ Behavior without keys (**the basic path stays usable and never breaks over a mis
 - **Returns**: `url` / `title` / `excerpt` / `fetched_at`, also wrapped in `<untrusted-web-content>`.
 - **Where it lives, and how to clear it**: defaults to `~/.cache/dsh-free-search/research.db`; set `RESEARCH_CACHE_DIR` to relocate it (a backup drive, or wherever you want it to travel with). **To clear it**: delete that directory — there is no background job and nothing left in the registry. Entries expire after 7 days and are pruned lazily on query, so stale rows never reach your results.
 - **`node:sqlite` unavailable**: when `node:sqlite` cannot be loaded, the cache is disabled entirely (no-op) — `research` still runs, `cache_search` returns an empty array, and the plugin never errors out over it. `node:sqlite` is unflagged from v22.13.0 / v23.4.0; 22.5–22.12 needs `--experimental-sqlite`, otherwise it takes the same no-op path.
+
+#### One-Tool Toolbox (`extra_search`)
+
+With `toolbox: true`, the long-tail tools no longer declare their schemas to the model one by one; they are reached through a single `extra_search({ mode, args })` tool: the model picks a mode, puts the arguments in `args`, and the call runs the mapped tool's own definition (execute / render / finalizeContent are reused as-is, so behaviour matches the standalone tool). `advanced_search` is unaffected and stays top-level; `deep_research` (registered only with the deep research extension) is not boxed either.
+
+- **Modes** (wire order): `weather`, `video`, `domain`, `multi`, `research`, `cache`, `platform`, `diagnose`, `paper`, `citations` — mapping to weather, video_search, domain_search, multi_search, research, cache_search, platform_search, free_search_test, scholar_fulltext, scholar_citations.
+- **Argument validation**: `args` is checked against the mapped tool's schema (unknown keys included); on failure the schema is returned with the error so the model can retry.
+- **Interaction with disabledTools**: a switched-off tool's mode leaves the enum; when every boxed tool is off, `extra_search` is not registered at all.
+- **Prompt**: the tools segment no longer lists the boxed tools and shows one `extra_search` line instead; the search-vs-fetch constraint points the research sentence at `extra_search` mode research.
+- **Not volatile**: changing `toolbox` restarts the plugin and re-registers every tool; the change takes effect as soon as the setting is saved.
 
 ### Local Engine Switcher (`tools/`)
 
