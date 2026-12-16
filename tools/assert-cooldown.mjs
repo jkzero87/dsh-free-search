@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   parseResetDelay,
   cooldownDelayFor,
+  failureCooldownDelay,
   keyFingerprint,
   keyCooldownId,
   createCooldownStore,
@@ -43,6 +44,29 @@ check("the delay for a failure class matches its semantics", () => {
   assert.equal(cooldownDelayFor("transient", "socket hang up"), null);
   assert.equal(cooldownDelayFor("transient", "overloaded, retry-after 90"), 90_000);
   assert.equal(cooldownDelayFor("auth", "eligibility check failed"), REGION_COOLDOWN_MS);
+});
+
+check("the DDG bot-wall rest is configurable, the other classes are untouched", () => {
+  const opts = { ddgBotWallMs: 1_800_000 };
+  // DDG family + bot-wall + no reset/region hint -> the configurable rest.
+  assert.equal(failureCooldownDelay("ddg", "bot-wall", "captcha", opts), 1_800_000);
+  assert.equal(failureCooldownDelay("ddg-lite", "bot-wall", "anomaly detected", opts), 1_800_000);
+  // A reset time in the message still wins, and so does a region lock.
+  assert.equal(failureCooldownDelay("ddg", "bot-wall", "retry-after 120", opts), 120_000);
+  assert.equal(failureCooldownDelay("ddg", "bot-wall", "not available in your region", opts), REGION_COOLDOWN_MS);
+  // Other engines keep the upstream short bot-wall rest.
+  assert.equal(failureCooldownDelay("bing", "bot-wall", "captcha", opts), SHORT_COOLDOWN_MS);
+  // Other classes on DDG keep their semantics.
+  assert.equal(failureCooldownDelay("ddg", "auth", "invalid key", opts), SESSION);
+  assert.equal(failureCooldownDelay("ddg", "quota", "quota exceeded", opts), DEFAULT_QUOTA_COOLDOWN_MS);
+  assert.equal(failureCooldownDelay("ddg", "transient", "socket hang up", opts), null);
+  assert.equal(failureCooldownDelay("ddg", "transient", "overloaded", { ...opts, rateLimited: true }), SHORT_COOLDOWN_MS);
+  // The option left at the upstream default, and zero meaning "no rest".
+  assert.equal(failureCooldownDelay("ddg", "bot-wall", "captcha"), SHORT_COOLDOWN_MS);
+  assert.equal(failureCooldownDelay("ddg", "bot-wall", "captcha", { ddgBotWallMs: 0 }), 0);
+  // The engine list itself is configurable.
+  assert.equal(failureCooldownDelay("serpapi", "bot-wall", "captcha", { ddgBotWallMs: 5, ddgBotWallEngines: ["serpapi"] }), 5);
+  assert.equal(failureCooldownDelay("ddg", "bot-wall", "captcha", { ddgBotWallMs: 5, ddgBotWallEngines: [] }), SHORT_COOLDOWN_MS);
 });
 
 check("keys get a stable, distinct fingerprint", () => {
@@ -97,5 +121,58 @@ check("per-key state is separate from the engine state", () => {
   assert.equal(store.isCooling(two), false, "a spent key must not cool its sibling");
   assert.equal(store.isCooling("exa"), false, "and it must not freeze the engine on its own");
 });
+
+// Wiring: the option reaches applyFailureCooldown through apply(). This runs a
+// real provider.search against a stubbed fetch (DDG answers with its anomaly
+// page), fully offline. DSH_HOME is redirected so the cooldown state file and
+// any activity records land in a temp dir.
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-fs-ddg-cooldown-"));
+  process.env.DSH_HOME = tmp;
+  process.env.DSH_FREE_SEARCH_ACTIVITY_NO_PERSIST = "1";
+  const { apply, ALL_ENGINES, engineCooldowns } = await import("../lib/index.js");
+  const originalFetch = globalThis.fetch;
+  const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => body });
+  globalThis.fetch = async (url) => {
+    const host = new URL(String(url)).hostname;
+    // apply() starts a background region lookup; it is not a search request.
+    if (/cloudflare\.com|ip\.sb|ipinfo\.io/.test(host)) return reply(500, "");
+    if (/duckduckgo\.com/.test(host)) return reply(202, "<html>anomaly detected, unusual traffic</html>");
+    return reply(500, "");
+  };
+  const makeDdgProvider = (config = {}) => {
+    engineCooldowns.clear();
+    let provider;
+    apply({
+      logger: { info() {}, warn() {} },
+      get() { return undefined; },
+      inject() {},
+      web: {
+        searchProviderId: "custom-search", fetchProviderId: "custom-fetch",
+        registerSearchProvider(value) { provider = value; },
+        registerFetchProvider() {},
+      },
+    }, { provider: "ddg", cache: false, disabledEngines: ALL_ENGINES.filter((id) => id !== "ddg"), ...config });
+    return provider;
+  };
+  const request = { query: "example query words", maxResults: 3 };
+  try {
+    // Default: the option is absent, the upstream short bot-wall rest applies.
+    await makeDdgProvider({}).search(request).catch(() => {});
+    const shortRest = engineCooldowns.remaining("ddg");
+    assert.ok(shortRest > SHORT_COOLDOWN_MS - 5_000 && shortRest <= SHORT_COOLDOWN_MS,
+      `default DDG bot-wall rest is ${shortRest}ms, expected ~${SHORT_COOLDOWN_MS}ms`);
+    // Configured: the longer rest applies.
+    await makeDdgProvider({ ddgBotWallCooldownMs: 1_800_000 }).search(request).catch(() => {});
+    const longRest = engineCooldowns.remaining("ddg");
+    assert.ok(longRest > 1_800_000 - 5_000 && longRest <= 1_800_000,
+      `configured DDG bot-wall rest is ${longRest}ms, expected ~1800000ms`);
+    checks += 2;
+    console.log("  ok  the configured DDG bot-wall rest reaches the search chain");
+    console.log("  ok  the default DDG bot-wall rest matches upstream");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
 
 console.log(`OK: ${checks} cooldown checks passed`);
